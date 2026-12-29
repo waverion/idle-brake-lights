@@ -1,0 +1,23 @@
+[package]
+name = "idle-brake-lights"
+version = "1.0.0"
+authors = ["Waverion"]
+description = "PengVIn mod that keeps brake lights on while stopped with the engine running"
+repository = "https://github.com/waverion/idle-brake-lights"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+
+[lib]
+name = "idle_brake_lights"
+crate-type = ["cdylib"]
+
+[dependencies]
+pengvin-mod = { path = "vendor/pengvin-mod" }
+
+[profile.release]
+strip = "debuginfo"
+
+[workspace]
+exclude = ["vendor"]

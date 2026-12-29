@@ -1,0 +1,7 @@
+name = "Idle Brake Lights"
+version = "1.0.0"
+author = "Waverion"
+description = "Keeps brake lights on for your vehicle and attached trailer while stopped with the engine running."
+library = "libidle_brake_lights.so"
+abi = "1.2"
+enabled = false

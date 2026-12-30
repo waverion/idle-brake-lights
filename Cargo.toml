@@ -1,6 +1,6 @@
 [package]
 name = "idle-brake-lights"
-version = "1.0.0"
+version = "1.0.1"
 authors = ["Waverion"]
 description = "PengVIn mod that keeps brake lights on while stopped with the engine running"
 repository = "https://github.com/waverion/idle-brake-lights"

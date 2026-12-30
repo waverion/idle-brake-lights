@@ -41,6 +41,7 @@ const REQUIRED_NATIVES: [(&str, u64); 11] = [
 /// Control hashes: brake, handbrake, and throttle (which brakes while rolling backward).
 const PEDALS: [u64; 3] = [0x6E1F_639B, 0x65D2_4C98, 0x5B9F_D4E2];
 const BRAKE: u8 = 1;
+const HANDBRAKE: u8 = 2;
 const THROTTLE: u8 = 4;
 const PEDAL_TOUCHED: f32 = 0.1;
 
@@ -92,8 +93,8 @@ impl Hold {
         if !engine_running {
             return Self::Off;
         }
-        let driving_off = pedals & THROTTLE != 0 && pedals & BRAKE == 0;
-        let reversing_off = pedals & BRAKE != 0 && pedals & THROTTLE == 0;
+        let driving_off = pedals & THROTTLE != 0 && pedals & (BRAKE | HANDBRAKE) == 0;
+        let reversing_off = pedals & BRAKE != 0 && pedals & (THROTTLE | HANDBRAKE) == 0;
         let brake_carried_in = match self {
             Self::Stopped(_, carried, _) => carried && pedals & BRAKE != 0,
             Self::Off | Self::Braking(_) | Self::Reversing => pedals & BRAKE != 0,
@@ -110,7 +111,7 @@ impl Hold {
                 matches!(self, Self::Stopped(_, true, true)) && reversing_off && speed > 0.0;
             let live_reverse = matches!(self, Self::Stopped(_, _, _) | Self::Reversing)
                 && input_reversing
-                && pedals & THROTTLE == 0;
+                && pedals & (THROTTLE | HANDBRAKE) == 0;
             return if fresh_reverse || moving_from_zero || live_reverse {
                 Self::Reversing
             } else if driving_off {
@@ -447,5 +448,20 @@ mod tests {
         );
         assert_eq!(held.next(at(0.0, BRAKE, false)), Hold::Stopped(0.0, true, true));
         assert_eq!(Hold::Stopped(0.0, true, true).next(at(0.01, BRAKE, false)), Hold::Reversing);
+    }
+
+    #[test]
+    fn handbrake_keeps_lights_lit_while_revving() {
+        let rev_with_hb = at(0.0, HANDBRAKE | THROTTLE, false);
+        assert_eq!(STILL.next(rev_with_hb), STILL);
+        assert_eq!(STILL.next(at(0.0, HANDBRAKE, false)), STILL);
+        // Releasing handbrake while throttle is held still drops out instantly.
+        assert_eq!(STILL.next(at(0.0, THROTTLE, false)), Hold::Off);
+        // Handbrake + brake (or negative throttle input) stays lit until handbrake is released.
+        let rev_in_with_hb = Reading { input_reversing: true, ..at(0.0, HANDBRAKE | BRAKE, false) };
+        assert_eq!(STILL.next(rev_in_with_hb), STILL);
+        assert_eq!(STILL.next(at(0.0, BRAKE, false)), Hold::Reversing);
+        // Moving above the stopped threshold while holding handbrake + throttle still releases.
+        assert_eq!(STILL.next(at(0.9, HANDBRAKE | THROTTLE, false)), Hold::Off);
     }
 }

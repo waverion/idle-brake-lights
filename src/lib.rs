@@ -23,6 +23,8 @@ const GET_CONTROL_NORMAL: u64 = 0xACD8_4A9C_13C3_6472;
 // Optional natives: if absent on a build, the mod falls back cleanly instead of disabling itself.
 const GET_VEHICLE_TRAILER_VEHICLE: u64 = 0x613C_F8BE_3079_85DC;
 const TRY_GET_VEHICLE_CONTROL_INPUT_VALUE: u64 = 0x2FB1_02F5_2A8C_C950;
+/// Whether something holds a light group; `_GET_LIGHTS_STATE` only says whether the group is lit.
+const GET_LIGHTS_FLAG: u64 = 0x4D64_9D5A_69C1_BD17;
 
 const REQUIRED_NATIVES: [(&str, u64); 11] = [
     ("PLAYER_PED_ID", PLAYER_PED_ID),
@@ -149,7 +151,8 @@ impl Hold {
         }
 
         let still_braking = match self {
-            Self::Off if game_lit => pedals,
+            // Never the throttle: it only brakes when rolling backward, and then drives off.
+            Self::Off if game_lit => pedals & !THROTTLE,
             Self::Off | Self::Stopped(_, _, _) | Self::Reversing => 0,
             Self::Braking(at_takeover) => at_takeover & pedals,
         };
@@ -324,13 +327,21 @@ impl IdleBrakeLights {
                 }
                 car.trailer = new_trailer;
             }
-            self.set_brake_lights(SET_LIGHTS_STATE, vehicle, true);
+            self.hold(vehicle);
             if let Some(trailer) = car.trailer {
-                self.set_brake_lights(SET_LIGHTS_STATE, trailer, true);
+                self.hold(trailer);
             }
             car.seen_dark = false;
         } else if was.is_held() {
             self.release_car(car);
+        }
+    }
+
+    /// Holds the brake lights on unless something already holds them: this mod, or another one
+    /// flashing them. Once that one lets go, the next tick takes over.
+    fn hold(&self, vehicle: Handle) {
+        if !self.flag(GET_LIGHTS_FLAG, &[vehicle[0], vehicle[1], BRAKE_LIGHTS]) {
+            self.set_brake_lights(SET_LIGHTS_STATE, vehicle, true);
         }
     }
 
@@ -388,6 +399,12 @@ impl IdleBrakeLights {
             self.host.log(
                 LogLevel::Warn,
                 "live reverse input inactive: native unavailable",
+            );
+        }
+        if !natives.exists(GET_LIGHTS_FLAG) {
+            self.host.log(
+                LogLevel::Warn,
+                "shared-hold check inactive: _GET_LIGHTS_FLAG unavailable",
             );
         }
     }
@@ -565,6 +582,14 @@ mod tests {
             Hold::Stopped(0.0, true, true).next(at(0.01, BRAKE, false)),
             Hold::Reversing
         );
+    }
+
+    #[test]
+    fn throttle_never_takes_over() {
+        let held = Hold::Off.next(at(2.0, BRAKE | THROTTLE, true));
+        assert_eq!(held, Hold::Braking(BRAKE));
+        assert_eq!(held.next(at(2.0, THROTTLE, true)), Hold::Off);
+        assert_eq!(Hold::Off.next(at(2.0, THROTTLE, true)), Hold::Off);
     }
 
     #[test]

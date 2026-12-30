@@ -36,7 +36,7 @@ cc -Ivendor/pengvin-mod/include tests/host.c -o target/host -ldl
 target/host target/release/libidle_brake_lights.so
 ```
 
-Made for title build `1.0.2.1`, single-player. Mods that also override brake lights on layer 2 (such as `brake-check`) conflict in low-speed flash windows below `3.0 m/s` (`10.8 km/h`).
+Made for title build `1.0.2.1`, single-player. Yields to other mods that already hold `BRAKE_LIGHTS` (such as `brake-check`) using `_GET_LIGHTS_FLAG`.
 
 ## Licence
 

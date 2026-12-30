@@ -30,9 +30,15 @@ const REQUIRED_NATIVES: [(&str, u64); 11] = [
     ("GET_PED_IN_VEHICLE_SEAT", GET_PED_IN_VEHICLE_SEAT),
     ("GET_ENTITY_SPEED", GET_ENTITY_SPEED),
     ("DOES_ENTITY_EXIST", DOES_ENTITY_EXIST),
-    ("GET_IS_VEHICLE_ENGINE_RUNNING", GET_IS_VEHICLE_ENGINE_RUNNING),
+    (
+        "GET_IS_VEHICLE_ENGINE_RUNNING",
+        GET_IS_VEHICLE_ENGINE_RUNNING,
+    ),
     ("_SET_LIGHTS_STATE", SET_LIGHTS_STATE),
-    ("_SET_LIGHTS_TO_CONTROL_INPUT_STATE", SET_LIGHTS_TO_CONTROL_INPUT_STATE),
+    (
+        "_SET_LIGHTS_TO_CONTROL_INPUT_STATE",
+        SET_LIGHTS_TO_CONTROL_INPUT_STATE,
+    ),
     ("_GET_LIGHTS_STATE", GET_LIGHTS_STATE),
     ("IS_CONTROL_PRESSED", IS_CONTROL_PRESSED),
     ("GET_CONTROL_NORMAL", GET_CONTROL_NORMAL),
@@ -49,7 +55,11 @@ const PEDAL_TOUCHED: f32 = 0.1;
 const INPUT_THROTTLE: u64 = 0xEA01_51DC;
 const INPUT_BRAKE: u64 = 0x0E83_633C;
 
+/// Light group hashes for `_GET_LIGHTS_STATE` / `_SET_LIGHTS_STATE`.
 const BRAKE_LIGHTS: u64 = 0x6D5B_C0DC;
+const LOW_BEAMS: u64 = 0xC6A2_C4F2;
+const HIGH_BEAMS: u64 = 0xE3A0_BAC9;
+
 const OVERRIDE_LAYER: u64 = 2;
 const DRIVER_SEAT: u64 = 0xFFFF_FFFF; // -1 as i32
 
@@ -89,7 +99,14 @@ impl Hold {
 
     /// A NaN speed compares false everywhere and counts as moving.
     fn next(self, now: Reading) -> Self {
-        let Reading { dt, engine_running, speed, pedals, game_lit, input_reversing } = now;
+        let Reading {
+            dt,
+            engine_running,
+            speed,
+            pedals,
+            game_lit,
+            input_reversing,
+        } = now;
         if !engine_running {
             return Self::Off;
         }
@@ -160,9 +177,23 @@ struct State {
     live_inputs: bool,
 }
 
+struct Settings {
+    enabled: AtomicU32,
+    headlights_only: AtomicU32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: AtomicU32::new(0),
+            headlights_only: AtomicU32::new(0),
+        }
+    }
+}
+
 struct IdleBrakeLights {
     host: Host,
-    enabled: AtomicU32,
+    settings: Settings,
     state: Mutex<State>,
 }
 
@@ -177,15 +208,23 @@ impl IdleBrakeLights {
     }
 
     fn flag(&self, native: u64, args: &[u64]) -> bool {
-        self.call::<1>(native, args).is_some_and(|r| r[0] & 0xFF != 0)
+        self.call::<1>(native, args)
+            .is_some_and(|r| r[0] & 0xFF != 0)
     }
 
     fn driven_vehicle(&self) -> Option<Handle> {
         let ped = self.handle(PLAYER_PED_ID, &[])?;
         let vehicle = self.handle(GET_VEHICLE_PED_IS_USING, &[ped[0], ped[1], 0])?;
-        let driver =
-            self.handle(GET_PED_IN_VEHICLE_SEAT, &[vehicle[0], vehicle[1], DRIVER_SEAT])?;
+        let driver = self.handle(
+            GET_PED_IN_VEHICLE_SEAT,
+            &[vehicle[0], vehicle[1], DRIVER_SEAT],
+        )?;
         (driver == ped).then_some(vehicle)
+    }
+
+    fn headlights_on(&self, vehicle: Handle) -> bool {
+        self.flag(GET_LIGHTS_STATE, &[vehicle[0], vehicle[1], LOW_BEAMS])
+            || self.flag(GET_LIGHTS_STATE, &[vehicle[0], vehicle[1], HIGH_BEAMS])
     }
 
     fn attached_trailer(&self, vehicle: Handle) -> Option<Handle> {
@@ -205,7 +244,8 @@ impl IdleBrakeLights {
     fn control_input(&self, vehicle: Handle, key: u64) -> Option<f32> {
         let mut value: f32 = 0.0;
         let args = [vehicle[0], vehicle[1], key, (&raw mut value) as u64];
-        self.flag(TRY_GET_VEHICLE_CONTROL_INPUT_VALUE, &args).then_some(value)
+        self.flag(TRY_GET_VEHICLE_CONTROL_INPUT_VALUE, &args)
+            .then_some(value)
     }
 
     fn pedal_down(&self, control: u64) -> bool {
@@ -216,14 +256,23 @@ impl IdleBrakeLights {
                 .is_some_and(|r| f32::from_bits(r[0] as u32) > PEDAL_TOUCHED)
     }
 
-    fn update(&self, car: &mut Car, dt: f32, trailers: bool, live_inputs: bool) {
+    fn update(
+        &self,
+        car: &mut Car,
+        dt: f32,
+        trailers: bool,
+        live_inputs: bool,
+        headlights_only: bool,
+    ) {
         let vehicle = car.vehicle;
-        let Some(raw_speed) = self.call::<1>(GET_ENTITY_SPEED, &vehicle) else { return };
+        let Some(raw_speed) = self.call::<1>(GET_ENTITY_SPEED, &vehicle) else {
+            return;
+        };
         let speed = f32::from_bits(raw_speed[0] as u32);
         let engine_running = self.flag(GET_IS_VEHICLE_ENGINE_RUNNING, &vehicle);
         let was = car.hold;
 
-        if !engine_running {
+        if !engine_running || (headlights_only && !self.headlights_on(vehicle)) {
             car.hold = Hold::Off;
             car.seen_dark = true;
             if was.is_held() {
@@ -262,7 +311,11 @@ impl IdleBrakeLights {
         });
 
         if car.hold.is_held() {
-            let new_trailer = if trailers { self.attached_trailer(vehicle) } else { None };
+            let new_trailer = if trailers {
+                self.attached_trailer(vehicle)
+            } else {
+                None
+            };
             if car.trailer != new_trailer {
                 if let Some(old) = car.trailer
                     && was.is_held()
@@ -295,7 +348,14 @@ impl IdleBrakeLights {
     }
 
     fn set_brake_lights(&self, native: u64, vehicle: Handle, on: bool) {
-        let args = [vehicle[0], vehicle[1], BRAKE_LIGHTS, u64::from(on), OVERRIDE_LAYER, 0];
+        let args = [
+            vehicle[0],
+            vehicle[1],
+            BRAKE_LIGHTS,
+            u64::from(on),
+            OVERRIDE_LAYER,
+            0,
+        ];
         // SAFETY: as in `call`.
         unsafe { self.host.natives().call_void(native, &args) };
     }
@@ -308,7 +368,10 @@ impl IdleBrakeLights {
             .map(|(name, _)| *name)
             .collect();
         if !missing.is_empty() {
-            self.host.log(LogLevel::Error, &format!("inactive: missing {}", missing.join(", ")));
+            self.host.log(
+                LogLevel::Error,
+                &format!("inactive: missing {}", missing.join(", ")),
+            );
             state.usable = false;
             return;
         }
@@ -316,10 +379,16 @@ impl IdleBrakeLights {
         state.trailers = natives.exists(GET_VEHICLE_TRAILER_VEHICLE);
         state.live_inputs = natives.exists(TRY_GET_VEHICLE_CONTROL_INPUT_VALUE);
         if !state.trailers {
-            self.host.log(LogLevel::Warn, "trailer support inactive: native unavailable");
+            self.host.log(
+                LogLevel::Warn,
+                "trailer support inactive: native unavailable",
+            );
         }
         if !state.live_inputs {
-            self.host.log(LogLevel::Warn, "live reverse input inactive: native unavailable");
+            self.host.log(
+                LogLevel::Warn,
+                "live reverse input inactive: native unavailable",
+            );
         }
     }
 }
@@ -328,25 +397,43 @@ impl NativeMod for IdleBrakeLights {
     fn init(host: Host) -> Result<Self, String> {
         Ok(Self {
             host,
-            enabled: AtomicU32::new(0),
+            settings: Settings::default(),
             state: Mutex::default(),
         })
     }
 
     fn register(&self, host: Host) -> Result<(), String> {
-        let id = host
-            .config()
+        let config = host.config();
+        let enabled = config
             .register_bool(
                 "enabled",
-                "Brake lights while idling",
-                "Keeps brake lights on while stopped with the engine running.",
+                "Enabled",
+                "Master switch for keeping brake lights on while stopped with the engine running.",
                 true,
                 None,
                 0,
             )
-            .ok_or("failed to register setting")?;
-        self.enabled.store(id, Ordering::Relaxed);
-        host.log(LogLevel::Info, concat!("Idle Brake Lights ", env!("CARGO_PKG_VERSION"), " loaded"));
+            .ok_or("failed to register enabled setting")?;
+        let headlights_only = config
+            .register_bool(
+                "headlights_only",
+                "Only when headlights are on",
+                "Keep idle brake lights off while both low and high beams are off.",
+                false,
+                None,
+                0,
+            )
+            .ok_or("failed to register headlights_only setting")?;
+
+        self.settings.enabled.store(enabled, Ordering::Relaxed);
+        self.settings
+            .headlights_only
+            .store(headlights_only, Ordering::Relaxed);
+
+        host.log(
+            LogLevel::Info,
+            concat!("Idle Brake Lights ", env!("CARGO_PKG_VERSION"), " loaded"),
+        );
         Ok(())
     }
 
@@ -363,7 +450,8 @@ impl NativeMod for IdleBrakeLights {
             return;
         }
 
-        let enabled = self.host.config().get_bool(self.enabled.load(Ordering::Relaxed));
+        let config = self.host.config();
+        let enabled = config.get_bool(self.settings.enabled.load(Ordering::Relaxed));
         let vehicle = if enabled { self.driven_vehicle() } else { None };
         if state.car.as_ref().map(|car| car.vehicle) != vehicle {
             if let Some(mut old) = state.car.take()
@@ -379,9 +467,11 @@ impl NativeMod for IdleBrakeLights {
             });
         }
 
+        let headlights_only =
+            config.get_bool(self.settings.headlights_only.load(Ordering::Relaxed));
         let (trailers, live_inputs) = (state.trailers, state.live_inputs);
         if let Some(car) = &mut state.car {
-            self.update(car, dt as f32, trailers, live_inputs);
+            self.update(car, dt as f32, trailers, live_inputs, headlights_only);
         }
     }
 }
@@ -409,10 +499,19 @@ mod tests {
     fn stopped_needs_engine_and_avoids_flicker() {
         assert_eq!(Hold::Off.next(at(0.0, 0, false)), STILL);
         assert_eq!(Hold::Off.next(at(0.5, 0, false)), Hold::Off);
-        assert_eq!(STILL.next(at(0.5, 0, false)), Hold::Stopped(0.1, false, false));
+        assert_eq!(
+            STILL.next(at(0.5, 0, false)),
+            Hold::Stopped(0.1, false, false)
+        );
         assert_eq!(STILL.next(at(0.9, 0, true)), Hold::Off);
         assert_eq!(STILL.next(at(f32::NAN, BRAKE, true)), Hold::Off);
-        assert_eq!(STILL.next(Reading { engine_running: false, ..at(0.0, BRAKE, true) }), Hold::Off);
+        assert_eq!(
+            STILL.next(Reading {
+                engine_running: false,
+                ..at(0.0, BRAKE, true)
+            }),
+            Hold::Off
+        );
     }
 
     #[test]
@@ -420,7 +519,10 @@ mod tests {
         assert_eq!(STILL.next(at(0.0, THROTTLE, false)), Hold::Off);
         assert_eq!(STILL.next(at(0.5, THROTTLE, false)), Hold::Off);
         assert_eq!(STILL.next(at(0.0, THROTTLE | BRAKE, false)), STILL);
-        assert_eq!(Hold::Stopped(0.35, false, false).next(at(0.5, 0, false)), Hold::Off);
+        assert_eq!(
+            Hold::Stopped(0.35, false, false).next(at(0.5, 0, false)),
+            Hold::Off
+        );
         assert_eq!(
             Hold::Stopped(0.35, false, false).next(at(0.1, 0, false)),
             Hold::Stopped(0.0, false, false)
@@ -429,8 +531,14 @@ mod tests {
         assert_eq!(Hold::Reversing.next(at(0.1, BRAKE, false)), Hold::Reversing);
         assert_eq!(Hold::Reversing.next(at(0.4, BRAKE, false)), Hold::Off);
         assert_eq!(Hold::Reversing.next(at(0.0, 0, false)), STILL);
-        let rev_input = Reading { input_reversing: true, ..at(0.0, BRAKE, false) };
-        assert_eq!(Hold::Stopped(0.0, true, true).next(rev_input), Hold::Reversing);
+        let rev_input = Reading {
+            input_reversing: true,
+            ..at(0.0, BRAKE, false)
+        };
+        assert_eq!(
+            Hold::Stopped(0.0, true, true).next(rev_input),
+            Hold::Reversing
+        );
     }
 
     #[test]
@@ -441,13 +549,22 @@ mod tests {
         assert_eq!(held, Hold::Braking(BRAKE));
         assert_eq!(held.next(at(1.0, BRAKE, false)), held);
         assert_eq!(held.next(at(1.0, 0, true)), Hold::Off);
-        assert_eq!(held.next(at(0.2, BRAKE, false)), Hold::Stopped(0.0, true, false));
+        assert_eq!(
+            held.next(at(0.2, BRAKE, false)),
+            Hold::Stopped(0.0, true, false)
+        );
         assert_eq!(
             Hold::Stopped(0.0, true, false).next(at(0.1, BRAKE, false)),
             Hold::Stopped(0.0, true, false)
         );
-        assert_eq!(held.next(at(0.0, BRAKE, false)), Hold::Stopped(0.0, true, true));
-        assert_eq!(Hold::Stopped(0.0, true, true).next(at(0.01, BRAKE, false)), Hold::Reversing);
+        assert_eq!(
+            held.next(at(0.0, BRAKE, false)),
+            Hold::Stopped(0.0, true, true)
+        );
+        assert_eq!(
+            Hold::Stopped(0.0, true, true).next(at(0.01, BRAKE, false)),
+            Hold::Reversing
+        );
     }
 
     #[test]
@@ -455,13 +572,14 @@ mod tests {
         let rev_with_hb = at(0.0, HANDBRAKE | THROTTLE, false);
         assert_eq!(STILL.next(rev_with_hb), STILL);
         assert_eq!(STILL.next(at(0.0, HANDBRAKE, false)), STILL);
-        // Releasing handbrake while throttle is held still drops out instantly.
         assert_eq!(STILL.next(at(0.0, THROTTLE, false)), Hold::Off);
-        // Handbrake + brake (or negative throttle input) stays lit until handbrake is released.
-        let rev_in_with_hb = Reading { input_reversing: true, ..at(0.0, HANDBRAKE | BRAKE, false) };
+
+        let rev_in_with_hb = Reading {
+            input_reversing: true,
+            ..at(0.0, HANDBRAKE | BRAKE, false)
+        };
         assert_eq!(STILL.next(rev_in_with_hb), STILL);
         assert_eq!(STILL.next(at(0.0, BRAKE, false)), Hold::Reversing);
-        // Moving above the stopped threshold while holding handbrake + throttle still releases.
         assert_eq!(STILL.next(at(0.9, HANDBRAKE | THROTTLE, false)), Hold::Off);
     }
 }

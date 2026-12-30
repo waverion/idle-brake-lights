@@ -8,7 +8,7 @@
 #include "pengvin_mod.h"
 
 static struct {
-    bool driving, passenger, engine, exists, enabled;
+    bool driving, passenger, engine, exists, enabled, headlights_only, low_beams, high_beams;
     bool no_lights_native, no_trailer_native, no_inputs_native;
     float speed, in_throttle, in_brake;
     uint64_t veh, trailer;
@@ -18,9 +18,18 @@ static int on_calls, release_calls, trailer_on_calls, trailer_release_calls, bad
 static uint64_t last_veh;
 
 static void say(uintptr_t c, uint8_t l, pengvin_utf8_t m) { (void)c; printf("  [log %u] %.*s\n", l, (int)m.len, m.data); }
-static pengvin_config_id_t reg(uintptr_t c, pengvin_utf8_t k, pengvin_utf8_t l, pengvin_utf8_t d, bool v, pengvin_config_bool_fn f, uintptr_t u)
-{ (void)c; (void)k; (void)l; (void)d; (void)f; (void)u; w.enabled = v; return 7; }
-static bool get(uintptr_t c, pengvin_config_id_t id) { (void)c; return id == 7 && w.enabled; }
+static pengvin_config_id_t reg(uintptr_t c, pengvin_utf8_t k, pengvin_utf8_t l, pengvin_utf8_t d, bool v, pengvin_config_bool_fn f, uintptr_t u) {
+    (void)c; (void)l; (void)d; (void)f; (void)u;
+    if (k.len == 7 && memcmp(k.data, "enabled", 7) == 0) { w.enabled = v; return 7; }
+    if (k.len == 15 && memcmp(k.data, "headlights_only", 15) == 0) { w.headlights_only = v; return 8; }
+    bad++; return 0;
+}
+static bool get(uintptr_t c, pengvin_config_id_t id) {
+    (void)c;
+    if (id == 7) return w.enabled;
+    if (id == 8) return w.headlights_only;
+    bad++; return false;
+}
 static bool exists(uint64_t h) {
     if (w.no_lights_native && h == 0x322DBCF7D628E999ull) return false;
     if (w.no_trailer_native && h == 0x613CF8BE307985DCull) return false;
@@ -62,7 +71,13 @@ static bool invoke(uint64_t h, const uint64_t *a, size_t n, uint64_t *r, size_t 
         if (a[0] >= 500) trailer_release_calls++;
         else { release_calls++; lamp.forced = false; last_veh = a[0]; }
         break;
-    case 0x67AB7A0838693A63ull: if (n != 3 || a[2] != 0x6D5BC0DC) bad++; out[0] = lamp.shown; break;
+    case 0x67AB7A0838693A63ull:
+        if (n != 3) bad++;
+        if (a[2] == 0x6D5BC0DC) out[0] = lamp.shown;
+        else if (a[2] == 0xC6A2C4F2) out[0] = w.low_beams;
+        else if (a[2] == 0xE3A0BAC9) out[0] = w.high_beams;
+        else bad++;
+        break;
     case 0x6A8DA5B50C5DE432ull: if (n != 2 || a[0] != 0) bad++; out[0] = lamp.pedal && a[1] == lamp.pedal && lamp.squeeze > 0.5f; break;
     case 0xACD84A9C13C36472ull: if (n != 2 || a[0] != 0) bad++; if (lamp.pedal && a[1] == lamp.pedal) memcpy(out, &lamp.squeeze, 4); break;
     default: bad++;
@@ -142,6 +157,12 @@ int main(int argc, char **argv) {
         w.engine = true; step("engine on", true, 5, 5, 0);
         w.enabled = false; step("setting off", true, 5, 0, 1);
         w.enabled = true; step("setting on", true, 5, 5, 0);
+        w.headlights_only = true; w.low_beams = false; w.high_beams = false;
+        step("headlights-only off when beams off", true, 5, 0, 1);
+        w.low_beams = true; step("headlights-only on with low beams", true, 5, 5, 0);
+        w.low_beams = false; w.high_beams = true; step("headlights-only on with high beams", true, 5, 5, 0);
+        w.high_beams = false; step("headlights-only off when beams turn off", true, 5, 0, 1);
+        w.headlights_only = false; step("headlights-only disabled resumes hold", true, 5, 5, 0);
         w.driving = false; step("got out", true, 5, 0, 1);
         w.passenger = true; step("passenger", true, 5, 0, 0);
         w.passenger = false; w.driving = true; step("back at wheel", true, 5, 5, 0);
